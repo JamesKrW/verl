@@ -14,6 +14,7 @@
 
 import os
 import random
+import re
 import shutil
 
 import numpy as np
@@ -24,6 +25,8 @@ from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from verl.trainer.config import CheckpointConfig
 from verl.utils.device import get_device_name, get_torch_device
+
+_STEP_DIR = re.compile(r"global_step_(\d+)")
 
 
 class BaseCheckpointManager:
@@ -57,6 +60,7 @@ class BaseCheckpointManager:
             checkpoint_save_contents = ["model", "optimizer", "extra"]
         self.previous_global_step = None
         self.previous_saved_paths = []
+        self._adopted_disk_ckpts = False
 
         self.model = model
         self.optimizer = optimizer
@@ -162,6 +166,40 @@ class BaseCheckpointManager:
             if not os.path.exists(abs_path):
                 continue
             shutil.rmtree(abs_path, ignore_errors=True)
+            # once both roles (actor/critic) are gone, drop the step dir instead of leaving it holding data.pt
+            parent = os.path.dirname(abs_path)
+            try:
+                if _STEP_DIR.fullmatch(os.path.basename(parent)) and not any(
+                    os.path.isdir(os.path.join(parent, n)) for n in os.listdir(parent)
+                ):
+                    shutil.rmtree(parent, ignore_errors=True)
+            except FileNotFoundError:  # the other role removed it first
+                pass
+
+    def _sync_saved_paths(self, new_path: str = None):
+        """Reconcile the in-memory retention list with the disk.
+
+        Drops paths that no longer exist (e.g. a side save renamed away), so they do not take a slot.
+        With `new_path` = `<root>/global_step_N/<role>`, also adopts, once per process, this role's
+        checkpoints for steps < N that an earlier process left in `<root>` -- otherwise a resumed run
+        never deletes them.
+        """
+        self.previous_saved_paths = [p for p in self.previous_saved_paths if os.path.exists(p)]
+        if self._adopted_disk_ckpts or not new_path:
+            return
+        step_dir, role = os.path.split(os.path.abspath(new_path))
+        match = _STEP_DIR.fullmatch(os.path.basename(step_dir))
+        if not match:
+            return
+        self._adopted_disk_ckpts = True
+        root, step = os.path.dirname(step_dir), int(match.group(1))
+        older = []
+        for name in os.listdir(root):
+            m = _STEP_DIR.fullmatch(name)
+            path = os.path.join(root, name, role)
+            if m and int(m.group(1)) < step and os.path.isdir(path):
+                older.append((int(m.group(1)), path))
+        self.previous_saved_paths = [p for _, p in sorted(older)] + self.previous_saved_paths
 
     def ensure_checkpoint_capacity(self, max_ckpt_to_keep: int):
         """
@@ -171,6 +209,7 @@ class BaseCheckpointManager:
         until the new save completes successfully (handled by register_checkpoint).
         For max_ckpt_to_keep >= 2, we keep (max_ckpt_to_keep - 1) checkpoints before save.
         """
+        self._sync_saved_paths()
         if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 1):
             return
         if len(self.previous_saved_paths) >= max_ckpt_to_keep:
@@ -185,6 +224,7 @@ class BaseCheckpointManager:
         Adds the new checkpoint path to tracking and removes excess old
         checkpoints beyond max_ckpt_to_keep.
         """
+        self._sync_saved_paths(new_path)
         self.previous_saved_paths.append(new_path)
         if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0):
             return
